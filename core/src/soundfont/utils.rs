@@ -19,10 +19,6 @@ pub(super) fn get_speed_mult_from_keys(key: u8, base_key: u8) -> f32 {
     freq / base_freq
 }
 
-pub(super) fn key_vel_to_index(key: u8, vel: u8) -> usize {
-    (key as usize) * 128 + (vel as usize)
-}
-
 pub(super) fn cents_factor(cents: f32) -> f32 {
     2.0f32.powf(cents / 1200.0)
 }

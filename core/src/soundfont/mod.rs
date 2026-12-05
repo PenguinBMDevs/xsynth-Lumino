@@ -72,6 +72,27 @@ pub(super) struct LoopParams {
     pub stop: Option<u32>,
 }
 
+/// `EnvelopeDescriptor` 的位模式键：f32 不能 `Eq`/`Hash`，用 `to_bits` 生成稳定键。
+///
+/// 加载期 key/vel 展开会重复命中同一组包络参数（尤其多采样层音色），
+/// 用 HashMap 替代线性查找，避免每 preset O(entries × unique) 的比较。
+#[derive(PartialEq, Eq, Hash)]
+struct EnvelopeKey([u32; 7]);
+
+impl EnvelopeKey {
+    fn new(d: &EnvelopeDescriptor) -> Self {
+        Self([
+            d.start_percent.to_bits(),
+            d.delay.to_bits(),
+            d.attack.to_bits(),
+            d.hold.to_bits(),
+            d.decay.to_bits(),
+            d.sustain_percent.to_bits(),
+            d.release.to_bits(),
+        ])
+    }
+}
+
 struct SampleVoiceSpawnerParams {
     volume: f32,
     pan: f32,
@@ -86,10 +107,69 @@ struct SampleVoiceSpawnerParams {
     exclusive_class: Option<u8>,
 }
 
+/// 某个 key 下、某个力度区间对应的 spawner 参数。
+///
+/// 参数按值内联存储（不再每个 key/vel 一个 `Arc`），键内按 `vel` 升序排列，
+/// 由 `vel_index` 直接定位力度范围。旧布局 `128×128` 稀疏 `Vec<Vec<Arc<..>>>`
+/// 会为每个占用的槽位做一次小分配，GM 音色加载时可达数百万次。
+struct KeySpawnerParams {
+    vel: u8,
+    params: SampleVoiceSpawnerParams,
+}
+
+/// 单个 key 的 spawner 表：参数按力度排序 + 129 项前缀索引（O(1) 力度查找）。
+///
+/// 直接二分虽然只多几次比较，但每次都要跨 80 字节的大结构体读多个 cache line；
+/// 黑 MIDI 每秒数万 NoteOn 时会被放大。前缀索引只读 1~2 个 u32，热路径更稳。
+struct KeySpawnerTable {
+    entries: Vec<KeySpawnerParams>,
+    /// `vel_index[v]..vel_index[v + 1]` 是力度 `v` 的条目范围。
+    vel_index: [u32; 129],
+}
+
 pub(super) struct SoundfontInstrument {
     bank: u8,
     preset: u8,
-    spawner_params_list: Vec<Vec<Arc<SampleVoiceSpawnerParams>>>,
+    /// 每个 key 一条参数表；空槽位不占内存。
+    spawner_params_list: Box<[KeySpawnerTable]>,
+}
+
+/// 用堆上的 `Vec` 构造 128 个 key 的表，避免在 rayon worker 栈上生成 69KB 数组。
+fn new_spawner_table() -> Box<[KeySpawnerTable]> {
+    (0..128)
+        .map(|_| KeySpawnerTable {
+            entries: Vec::new(),
+            vel_index: [0; 129],
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+/// 预分配每个 key 的精确容量：避免加载时反复扩容拷贝，也避免 capacity 翻倍占内存。
+fn new_spawner_table_with_capacity(counts: &[u32; 128]) -> Box<[KeySpawnerTable]> {
+    counts
+        .iter()
+        .map(|count| KeySpawnerTable {
+            entries: Vec::with_capacity(*count as usize),
+            vel_index: [0; 129],
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+/// 按键内力度稳定排序（相同力度的多个层保持 region 原始顺序），并生成前缀索引。
+fn finalize_spawner_table(table: &mut [KeySpawnerTable]) {
+    for key in table.iter_mut() {
+        key.entries.sort_by_key(|entry| entry.vel);
+        let mut i = 0usize;
+        for vel in 0..128usize {
+            key.vel_index[vel] = i as u32;
+            while i < key.entries.len() && key.entries[i].vel as usize == vel {
+                i += 1;
+            }
+        }
+        key.vel_index[128] = i as u32;
+    }
 }
 
 /// Represents a sample soundfont to be used within XSynth.
@@ -269,10 +349,7 @@ impl SampleSoundfont {
         let samples = samples?;
 
         // Generate region params
-        let mut spawner_params_list = Vec::<Vec<Arc<SampleVoiceSpawnerParams>>>::new();
-        for _ in 0..(128 * 128) {
-            spawner_params_list.push(Vec::new());
-        }
+        let mut spawner_params_list = new_spawner_table();
 
         // Write region params
         for region in regions {
@@ -285,7 +362,6 @@ impl SampleSoundfont {
 
             for key in region.keyrange.clone() {
                 for vel in region.velrange.clone() {
-                    let index = key_vel_to_index(key as u8, vel);
                     let speed_mult =
                         get_speed_mult_from_keys(key as u8, region.pitch_keycenter as u8)
                             * cents_factor(region.tune as f32);
@@ -368,7 +444,7 @@ impl SampleSoundfont {
                             Arc::new([region_samples[0].clone(), region_samples[0].clone()]);
                     }
 
-                    let spawner_params = Arc::new(SampleVoiceSpawnerParams {
+                    let spawner_params = SampleVoiceSpawnerParams {
                         pan,
                         volume,
                         envelope: envelope_params,
@@ -380,12 +456,18 @@ impl SampleSoundfont {
                         loop_params,
                         sample: region_samples,
                         exclusive_class: None,
-                    });
+                    };
 
-                    spawner_params_list[index].push(spawner_params.clone());
+                    spawner_params_list[key as u8 as usize]
+                        .entries
+                        .push(KeySpawnerParams {
+                            vel,
+                            params: spawner_params,
+                        });
                 }
             }
         }
+        finalize_spawner_table(&mut spawner_params_list);
 
         Ok(SampleSoundfont {
             instruments: vec![SoundfontInstrument {
@@ -410,120 +492,145 @@ impl SampleSoundfont {
         stream_params: AudioStreamParams,
         options: SoundfontInitOptions,
     ) -> Result<Self, Sf2ParseError> {
-        let presets =
-            xsynth_soundfonts::sf2::load_soundfont(sf2_path.into(), stream_params.sample_rate)?;
+        let presets = crate::profiling::tracy_zone!("sf2_parse", {
+            xsynth_soundfonts::sf2::load_soundfont(sf2_path.into(), stream_params.sample_rate)?
+        });
 
-        let mut instruments = Vec::new();
-
-        for preset in presets {
-            if let Some(bank) = options.bank {
-                if bank != preset.bank as u8 {
-                    continue;
-                }
-            }
-            if let Some(presetn) = options.preset {
-                if presetn != preset.preset as u8 {
-                    continue;
-                }
-            }
-
-            let mut spawner_params_list = Vec::<Vec<Arc<SampleVoiceSpawnerParams>>>::new();
-            for _ in 0..(128 * 128) {
-                spawner_params_list.push(Vec::new());
-            }
-
-            let mut unique_envelope_params =
-                Vec::<(EnvelopeDescriptor, Arc<EnvelopeParameters>)>::new();
-
-            for region in preset.regions {
-                for key in region.keyrange.clone() {
-                    for vel in region.velrange.clone() {
-                        let index = key_vel_to_index(key, vel);
-                        let note_params = region.note_params(key, vel);
-                        let envelope =
-                            envelope_descriptor_from_region_params(&note_params.ampeg_envelope);
-                        let envelope_params = if let Some((_, params)) = unique_envelope_params
-                            .iter()
-                            .find(|(descriptor, _)| *descriptor == envelope)
-                        {
-                            params.clone()
-                        } else {
-                            let params = Arc::new(envelope.to_envelope_params(
-                                stream_params.sample_rate,
-                                options.vol_envelope_options,
-                            ));
-                            unique_envelope_params.push((envelope, params.clone()));
-                            params
-                        };
-                        let tuned_key_cents =
-                            (key as f32 - region.root_key as f32) * region.scale_tuning as f32;
-                        let speed_mult = cents_factor(
-                            tuned_key_cents
-                                + region.fine_tune as f32
-                                + region.coarse_tune as f32 * 100.0
-                                + note_params.tune_cents,
-                        );
-
-                        let mut cutoff = None;
-                        if options.use_effects {
-                            if let Some(cutoff_t) = note_params.cutoff {
-                                if cutoff_t >= 1.0 {
-                                    cutoff = Some(cutoff_t.clamp(
-                                        1.0,
-                                        stream_params.sample_rate as f32 / 2.0 - 100.0,
-                                    ));
-                                }
+        // 预设之间彼此独立：并行构建，`collect` 保持原有预设顺序。
+        // 单个预设内部仍按「region 顺序 → key → vel」展开，因此同一 key/vel 下的
+        // spawner 顺序与串行构建完全一致（输出逐位等价）。
+        let instruments: Vec<SoundfontInstrument> = crate::profiling::tracy_zone!("sf2_build", {
+            presets
+                .into_par_iter()
+                .filter(|preset| {
+                    let bank_ok = match options.bank {
+                        Some(bank) => bank == preset.bank as u8,
+                        None => true,
+                    };
+                    let preset_ok = match options.preset {
+                        Some(presetn) => presetn == preset.preset as u8,
+                        None => true,
+                    };
+                    bank_ok && preset_ok
+                })
+                .map(|preset| {
+                    // 每个 key 一条参数表；先按 region 的力度跨度统计精确容量，
+                    // 既避免 128×128 稀疏表的逐槽分配，也避免 Vec 扩容/容量翻倍。
+                    let mut key_counts = [0u32; 128];
+                    for region in &preset.regions {
+                        let (vs, ve) = (*region.velrange.start(), *region.velrange.end());
+                        if vs <= ve {
+                            let vspan = ve as u32 - vs as u32 + 1;
+                            for key in region.keyrange.clone() {
+                                key_counts[key as usize] =
+                                    key_counts[key as usize].saturating_add(vspan);
                             }
                         }
-
-                        let pan = ((note_params.pan as f32 / 500.0) + 1.0) / 2.0;
-
-                        let loop_params = LoopParams {
-                            mode: if region.loop_start == region.loop_end {
-                                LoopMode::NoLoop
-                            } else {
-                                region.loop_mode
-                            },
-                            offset: region.offset,
-                            start: region.loop_start,
-                            end: region.loop_end,
-                            stop: Some(region.sample_end),
-                        };
-
-                        let mut region_samples = region.sample.clone();
-                        if stream_params.channels == ChannelCount::Stereo
-                            && region_samples.len() == 1
-                        {
-                            region_samples =
-                                Arc::new([region_samples[0].clone(), region_samples[0].clone()]);
-                        }
-
-                        let spawner_params = Arc::new(SampleVoiceSpawnerParams {
-                            pan,
-                            volume: note_params.volume,
-                            envelope: envelope_params,
-                            speed_mult,
-                            cutoff,
-                            resonance: db_to_amp(note_params.resonance) * Q_BUTTERWORTH_F32,
-                            filter_type: FilterType::LowPass,
-                            interpolator: options.interpolator,
-                            loop_params,
-                            sample: region_samples,
-                            exclusive_class: region.exclusive_class,
-                        });
-
-                        spawner_params_list[index].push(spawner_params.clone());
                     }
-                }
-            }
+                    let mut spawner_params_list = new_spawner_table_with_capacity(&key_counts);
+                    let mut unique_envelope_params: HashMap<EnvelopeKey, Arc<EnvelopeParameters>> =
+                        HashMap::new();
 
-            let new = SoundfontInstrument {
-                bank: preset.bank as u8,
-                preset: preset.preset as u8,
-                spawner_params_list,
-            };
-            instruments.push(new);
-        }
+                    for region in preset.regions {
+                        for key in region.keyrange.clone() {
+                            for vel in region.velrange.clone() {
+                                let note_params = region.note_params(key, vel);
+                                let envelope = envelope_descriptor_from_region_params(
+                                    &note_params.ampeg_envelope,
+                                );
+                                let envelope_params = match unique_envelope_params
+                                    .entry(EnvelopeKey::new(&envelope))
+                                {
+                                    std::collections::hash_map::Entry::Occupied(e) => {
+                                        e.get().clone()
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(e) => {
+                                        let params = Arc::new(envelope.to_envelope_params(
+                                            stream_params.sample_rate,
+                                            options.vol_envelope_options,
+                                        ));
+                                        e.insert(params.clone());
+                                        params
+                                    }
+                                };
+                                let tuned_key_cents = (key as f32 - region.root_key as f32)
+                                    * region.scale_tuning as f32;
+                                let speed_mult = cents_factor(
+                                    tuned_key_cents
+                                        + region.fine_tune as f32
+                                        + region.coarse_tune as f32 * 100.0
+                                        + note_params.tune_cents,
+                                );
+
+                                let mut cutoff = None;
+                                if options.use_effects {
+                                    if let Some(cutoff_t) = note_params.cutoff {
+                                        if cutoff_t >= 1.0 {
+                                            cutoff = Some(cutoff_t.clamp(
+                                                1.0,
+                                                stream_params.sample_rate as f32 / 2.0 - 100.0,
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                let pan = ((note_params.pan as f32 / 500.0) + 1.0) / 2.0;
+
+                                let loop_params = LoopParams {
+                                    mode: if region.loop_start == region.loop_end {
+                                        LoopMode::NoLoop
+                                    } else {
+                                        region.loop_mode
+                                    },
+                                    offset: region.offset,
+                                    start: region.loop_start,
+                                    end: region.loop_end,
+                                    stop: Some(region.sample_end),
+                                };
+
+                                let mut region_samples = region.sample.clone();
+                                if stream_params.channels == ChannelCount::Stereo
+                                    && region_samples.len() == 1
+                                {
+                                    region_samples = Arc::new([
+                                        region_samples[0].clone(),
+                                        region_samples[0].clone(),
+                                    ]);
+                                }
+
+                                let spawner_params = SampleVoiceSpawnerParams {
+                                    pan,
+                                    volume: note_params.volume,
+                                    envelope: envelope_params,
+                                    speed_mult,
+                                    cutoff,
+                                    resonance: db_to_amp(note_params.resonance) * Q_BUTTERWORTH_F32,
+                                    filter_type: FilterType::LowPass,
+                                    interpolator: options.interpolator,
+                                    loop_params,
+                                    sample: region_samples,
+                                    exclusive_class: region.exclusive_class,
+                                };
+
+                                spawner_params_list[key as usize]
+                                    .entries
+                                    .push(KeySpawnerParams {
+                                        vel,
+                                        params: spawner_params,
+                                    });
+                            }
+                        }
+                    }
+                    finalize_spawner_table(&mut spawner_params_list);
+
+                    SoundfontInstrument {
+                        bank: preset.bank as u8,
+                        preset: preset.preset as u8,
+                        spawner_params_list,
+                    }
+                })
+                .collect()
+        });
 
         Ok(SampleSoundfont {
             instruments,
@@ -561,13 +668,13 @@ impl SoundfontBase for SampleSoundfont {
                 sf: &SoundfontInstrument,
                 stream_params: &AudioStreamParams,
             ) -> Vec<Box<dyn VoiceSpawner>> {
-                if sf.spawner_params_list.is_empty() {
-                    return Vec::new();
-                }
-
-                let index = key_vel_to_index(key, vel);
-                let mut vec = Vec::<Box<dyn VoiceSpawner>>::new();
-                for spawner in &sf.spawner_params_list[index] {
+                // 力度前缀索引：O(1) 定位该力度对应的条目范围。
+                let table = &sf.spawner_params_list[key as usize];
+                let start = table.vel_index[vel as usize] as usize;
+                let end = table.vel_index[vel as usize + 1] as usize;
+                let mut vec = Vec::<Box<dyn VoiceSpawner>>::with_capacity(end - start);
+                for entry in &table.entries[start..end] {
+                    let spawner = &entry.params;
                     match stream_params.channels {
                         ChannelCount::Stereo => vec.push(Box::new(
                             StereoSampledVoiceSpawner::<S>::new(spawner, vel, *stream_params),
@@ -581,17 +688,13 @@ impl SoundfontBase for SampleSoundfont {
             }
         );
 
-        let empty = SoundfontInstrument {
-            bank: 0,
-            preset: 0,
-            spawner_params_list: Vec::new(),
-        };
-
-        let instrument = self
+        let Some(instrument) = self
             .instruments
             .iter()
             .find(|i| i.bank == bank && i.preset == preset)
-            .unwrap_or(&empty);
+        else {
+            return Vec::new();
+        };
 
         get(key, vel, instrument, self.stream_params())
     }
