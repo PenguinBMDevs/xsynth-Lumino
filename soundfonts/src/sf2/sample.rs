@@ -85,32 +85,36 @@ impl Sf2Sample {
                         .expect("invalid sample header bounds")
                         as usize;
                     let mut sample = Vec::<f32>::with_capacity(len);
-
-                    if let Some(extra) = &extra {
-                        // SF2 is 24-bit: 低 8 位在 sm24，高 16 位在 smpl。
-                        for i in start as usize..end as usize {
-                            let n0 = extra[i];
-                            let n1 = smpl[i * 2];
-                            let n2 = smpl[i * 2 + 1];
-                            let sign = if (n2 & 0x80) != 0 { 0xFF } else { 0x00 };
-                            let raw = i32::from_le_bytes([n0, n1, n2, sign]);
-                            sample.push(raw as f32 / 8_388_607.0);
+                    crate::tracy_zone!("sf2_pcm_convert", {
+                        if let Some(extra) = &extra {
+                            // SF2 is 24-bit: 低 8 位在 sm24，高 16 位在 smpl。
+                            for i in start as usize..end as usize {
+                                let n0 = extra[i];
+                                let n1 = smpl[i * 2];
+                                let n2 = smpl[i * 2 + 1];
+                                let sign = if (n2 & 0x80) != 0 { 0xFF } else { 0x00 };
+                                let raw = i32::from_le_bytes([n0, n1, n2, sign]);
+                                sample.push(raw as f32 / 8_388_607.0);
+                            }
+                        } else {
+                            // SF2 is 16-bit
+                            let bytes = &smpl[start as usize * 2..end as usize * 2];
+                            for i in bytes.chunks_exact(2) {
+                                let raw = i16::from_le_bytes([i[0], i[1]]);
+                                sample.push(raw as f32 / i16::MAX as f32);
+                            }
                         }
+                    });
+                    let data = if h.sample_rate != sample_rate && !sample.is_empty() {
+                        crate::tracy_zone!("sf2_resample", {
+                            resample_vec(sample, h.sample_rate as f32, sample_rate as f32)
+                        })
                     } else {
-                        // SF2 is 16-bit
-                        let bytes = &smpl[start as usize * 2..end as usize * 2];
-                        for i in bytes.chunks_exact(2) {
-                            let raw = i16::from_le_bytes([i[0], i[1]]);
-                            sample.push(raw as f32 / i16::MAX as f32);
-                        }
-                    }
+                        sample.into()
+                    };
 
                     Sf2Sample {
-                        data: if h.sample_rate != sample_rate && !sample.is_empty() {
-                            resample_vec(sample, h.sample_rate as f32, sample_rate as f32)
-                        } else {
-                            sample.into()
-                        },
+                        data,
                         link_type: h.sample_type.into(),
                         linked_sample: match h.sample_type.into() {
                             Sf2SampleLinkType::Mono => None,

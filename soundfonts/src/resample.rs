@@ -25,13 +25,17 @@ pub fn resample_vec(vec: Vec<f32>, sample_rate: f32, new_sample_rate: f32) -> Ar
     };
 
     let len = vec.len();
-    let mut resampler = SincFixedIn::<f32>::new(
-        new_sample_rate as f64 / sample_rate as f64,
-        2.0,
-        params,
-        len,
-        1,
-    )
-    .unwrap();
-    resampler.process(&[vec], None).unwrap()[0].clone().into()
+    let mut resampler = crate::tracy_zone!("resample_new", {
+        SincFixedIn::<f32>::new(
+            new_sample_rate as f64 / sample_rate as f64,
+            2.0,
+            params,
+            len,
+            1,
+        )
+        .unwrap()
+    });
+    crate::tracy_zone!("resample_process", {
+        resampler.process(&[vec], None).unwrap()[0].clone().into()
+    })
 }
