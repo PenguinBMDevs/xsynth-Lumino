@@ -2816,6 +2816,7 @@ dependencies = [
  "simdeez",
  "soundfont",
  "thiserror",
+ "tracy-client",
 ]
 
 [[package]]

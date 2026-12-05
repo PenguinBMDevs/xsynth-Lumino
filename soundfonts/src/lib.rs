@@ -2,6 +2,18 @@ pub mod resample;
 pub mod sf2;
 pub mod sfz;
 
+/// 在 `$body` 执行期间发射一个 Tracy zone（仅 `tracy` feature；否则零成本）。
+macro_rules! tracy_zone {
+    ($name:literal, $body:block) => {{
+        #[cfg(feature = "tracy")]
+        let _tracy_zone = tracy_client::Client::running()
+            .map(|client| client.span(tracy_client::span_location!($name), 0));
+        $body
+    }};
+}
+
+pub(crate) use tracy_zone;
+
 /// Type of the audio filter used.
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
 pub enum FilterType {

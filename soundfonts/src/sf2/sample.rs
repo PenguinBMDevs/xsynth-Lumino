@@ -37,23 +37,26 @@ impl Sf2Sample {
         data: SampleData,
         sample_rate: u32,
     ) -> Result<Vec<Self>, Sf2ParseError> {
-        let smpl = if let Some(chunk) = data.smpl {
-            Self::read_chunk(file, chunk).map_err(|_| {
-                Sf2ParseError::FailedToParseFile("Error reading sample contents".to_string())
-            })?
-        } else {
-            return Err(Sf2ParseError::FailedToParseFile(
-                "Soundfont does not contain samples".to_string(),
-            ));
-        };
+        let smpl = crate::tracy_zone!("sf2_read_smpl", {
+            if let Some(chunk) = data.smpl {
+                Self::read_chunk(file, chunk).map_err(|_| {
+                    Sf2ParseError::FailedToParseFile("Error reading sample contents".to_string())
+                })?
+            } else {
+                return Err(Sf2ParseError::FailedToParseFile(
+                    "Soundfont does not contain samples".to_string(),
+                ));
+            }
+        });
 
-        let mut samples = Vec::new();
-
-        if let Some(sm24) = data.sm24 {
-            // SF2 is 24-bit
-            let extra = Self::read_chunk(file, sm24).map_err(|_| {
-                Sf2ParseError::FailedToParseFile("Error reading extra sample contents".to_string())
-            })?;
+        let extra = if let Some(sm24) = data.sm24 {
+            let extra = crate::tracy_zone!("sf2_read_sm24", {
+                Self::read_chunk(file, sm24).map_err(|_| {
+                    Sf2ParseError::FailedToParseFile(
+                        "Error reading extra sample contents".to_string(),
+                    )
+                })?
+            });
 
             let smpllen = smpl.len() / 2;
             let extralen = extra.len() - (smpllen % 2);
@@ -62,54 +65,67 @@ impl Sf2Sample {
                     "Invalid sample length".to_string(),
                 ));
             }
-
-            for i in 0..extralen {
-                let n0 = extra[i];
-                let n1 = smpl[i * 2];
-                let n2 = smpl[i * 2 + 1];
-                let sign = if (n2 & 0x80) != 0 { 0xFF } else { 0x00 };
-                let sample = i32::from_le_bytes([n0, n1, n2, sign]);
-                let conv = sample as f32 / 8_388_607.0;
-                samples.push(conv);
-            }
+            Some(extra)
         } else {
-            // SF2 is 16-bit
-            for i in smpl.chunks(2) {
-                let n0 = i[0];
-                let n1 = i[1];
-                let sample = i16::from_le_bytes([n0, n1]);
-                let conv = sample as f32 / i16::MAX as f32;
-                samples.push(conv);
-            }
-        }
+            None
+        };
 
-        let out: Vec<Sf2Sample> = headers
-            .into_par_iter()
-            .map(|h| {
-                let start = h.start;
-                let end = h.end;
-                let sample: Vec<f32> = samples[start as usize..end as usize].into();
+        // 直接按 sample header 的范围转换，避免「整池 f32 + 再逐 header 拷贝」：
+        // - 不再生成 2× 采样内存（整池 + 切片），峰值内存减半；
+        // - 转换随 header 并行（此前整池转换是串行瓶颈）；
+        // - 16/24-bit 的换算公式与逐位结果保持不变。
+        let out: Vec<Sf2Sample> = crate::tracy_zone!("sf2_convert_samples", {
+            headers
+                .into_par_iter()
+                .map(|h| {
+                    let start = h.start;
+                    let end = h.end;
+                    let len = end
+                        .checked_sub(start)
+                        .expect("invalid sample header bounds")
+                        as usize;
+                    let mut sample = Vec::<f32>::with_capacity(len);
 
-                Sf2Sample {
-                    data: if h.sample_rate != sample_rate && !sample.is_empty() {
-                        resample_vec(sample, h.sample_rate as f32, sample_rate as f32)
+                    if let Some(extra) = &extra {
+                        // SF2 is 24-bit: 低 8 位在 sm24，高 16 位在 smpl。
+                        for i in start as usize..end as usize {
+                            let n0 = extra[i];
+                            let n1 = smpl[i * 2];
+                            let n2 = smpl[i * 2 + 1];
+                            let sign = if (n2 & 0x80) != 0 { 0xFF } else { 0x00 };
+                            let raw = i32::from_le_bytes([n0, n1, n2, sign]);
+                            sample.push(raw as f32 / 8_388_607.0);
+                        }
                     } else {
-                        sample.into()
-                    },
-                    link_type: h.sample_type.into(),
-                    linked_sample: match h.sample_type.into() {
-                        Sf2SampleLinkType::Mono => None,
-                        _ => Some(h.sample_link),
-                    },
-                    original_length: end - start,
-                    loop_start: h.loop_start - start,
-                    loop_end: h.loop_end - start,
-                    sample_rate: h.sample_rate,
-                    origpitch: h.origpitch,
-                    pitchadj: h.pitchadj,
-                }
-            })
-            .collect();
+                        // SF2 is 16-bit
+                        let bytes = &smpl[start as usize * 2..end as usize * 2];
+                        for i in bytes.chunks_exact(2) {
+                            let raw = i16::from_le_bytes([i[0], i[1]]);
+                            sample.push(raw as f32 / i16::MAX as f32);
+                        }
+                    }
+
+                    Sf2Sample {
+                        data: if h.sample_rate != sample_rate && !sample.is_empty() {
+                            resample_vec(sample, h.sample_rate as f32, sample_rate as f32)
+                        } else {
+                            sample.into()
+                        },
+                        link_type: h.sample_type.into(),
+                        linked_sample: match h.sample_type.into() {
+                            Sf2SampleLinkType::Mono => None,
+                            _ => Some(h.sample_link),
+                        },
+                        original_length: end - start,
+                        loop_start: h.loop_start - start,
+                        loop_end: h.loop_end - start,
+                        sample_rate: h.sample_rate,
+                        origpitch: h.origpitch,
+                        pitchadj: h.pitchadj,
+                    }
+                })
+                .collect()
+        });
 
         Ok(out)
     }

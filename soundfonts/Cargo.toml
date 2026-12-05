@@ -22,3 +22,10 @@ simdeez = "3.0.1"
 thiserror = "1.0.63"
 soundfont = "0.1.0"
 rubato = "0.15.0"
+tracy-client = { version = "0.19.0", optional = true, default-features = false, features = [
+    "enable",
+] }
+
+[features]
+# 加载/解析期 Tracy 打点；由 xsynth-core 的 `tracy` feature 透传。
+tracy = ["dep:tracy-client"]

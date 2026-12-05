@@ -34,7 +34,7 @@ tracy-client = { version = "0.19.0", optional = true, default-features = false, 
 [features]
 serde = ["dep:serde"]
 # Tracy 性能插桩：启用后音频渲染热路径发射 zone；未启动 Tracy 客户端时自动降级为空操作。
-tracy = ["dep:tracy-client"]
+tracy = ["dep:tracy-client", "xsynth-soundfonts/tracy"]
 # 性能探针：对 1/N voice 做阶段级耗时采样（运行期 XSYNTH_VOICE_PROBE=1 开启）。
 voice_probe = []
 

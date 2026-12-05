@@ -108,25 +108,29 @@ pub fn load_soundfont(
     let mut file = File::open(sf2_path.clone())
         .map_err(|_| Sf2ParseError::FailedToReadFile(sf2_path.clone()))?;
     let file = &mut file;
-    let sf2 = soundfont::SoundFont2::load(file)
-        .map_err(|e| Sf2ParseError::FailedToParseFile(format!("{e:#?}")))?
-        .sort_presets();
+    let sf2 = crate::tracy_zone!("sf2_raw", {
+        soundfont::SoundFont2::load(file)
+            .map_err(|e| Sf2ParseError::FailedToParseFile(format!("{e:#?}")))?
+            .sort_presets()
+    });
 
-    let sample_data = sample::Sf2Sample::parse_sf2_samples(
-        file,
-        sf2.sample_headers,
-        sf2.sample_data,
-        sample_rate,
-    )?;
+    let sample_data = crate::tracy_zone!("sf2_samples", {
+        sample::Sf2Sample::parse_sf2_samples(
+            file,
+            sf2.sample_headers,
+            sf2.sample_data,
+            sample_rate,
+        )?
+    });
 
-    let instruments = instrument::Sf2Instrument::parse_instruments(sf2.instruments);
+    let instruments = crate::tracy_zone!("sf2_zones", {
+        instrument::Sf2Instrument::parse_instruments(sf2.instruments)
+    });
+    let presets = crate::tracy_zone!("sf2_presets", {
+        preset::Sf2ParsedPreset::parse_presets(sf2.presets)
+    });
 
-    let presets = preset::Sf2ParsedPreset::parse_presets(sf2.presets);
-
-    Ok(preset::Sf2ParsedPreset::merge_presets(
-        sample_data,
-        instruments,
-        presets,
-        sample_rate,
-    ))
+    Ok(crate::tracy_zone!("sf2_merge", {
+        preset::Sf2ParsedPreset::merge_presets(sample_data, instruments, presets, sample_rate)
+    }))
 }
