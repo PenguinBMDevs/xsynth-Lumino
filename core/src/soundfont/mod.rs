@@ -9,7 +9,11 @@ use std::{
 use biquad::Q_BUTTERWORTH_F32;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use thiserror::Error;
-use xsynth_soundfonts::{convert_sample_index, FilterType, LoopMode};
+use xsynth_soundfonts::{
+    convert_sample_index,
+    sf2::{Sf2NoteParams, Sf2Region},
+    FilterType, LoopMode,
+};
 
 use self::audio::load_audio_file;
 pub use self::audio::AudioLoadError;
@@ -105,6 +109,68 @@ struct SampleVoiceSpawnerParams {
     sample: Arc<[Arc<[f32]>]>,
     interpolator: Interpolator,
     exclusive_class: Option<u8>,
+}
+
+/// 由 `note_params` + key 组装单个 spawner 参数。
+///
+/// 与旧内联代码逐位一致；抽出来供「key 相关」与「key 无关」两条展开路径共用。
+fn build_spawner_params(
+    region: &Sf2Region,
+    key: u8,
+    note: &Sf2NoteParams,
+    envelope: Arc<EnvelopeParameters>,
+    stream_params: AudioStreamParams,
+    options: SoundfontInitOptions,
+) -> SampleVoiceSpawnerParams {
+    let tuned_key_cents = (key as f32 - region.root_key as f32) * region.scale_tuning as f32;
+    let speed_mult = cents_factor(
+        tuned_key_cents
+            + region.fine_tune as f32
+            + region.coarse_tune as f32 * 100.0
+            + note.tune_cents,
+    );
+
+    let mut cutoff = None;
+    if options.use_effects {
+        if let Some(cutoff_t) = note.cutoff {
+            if cutoff_t >= 1.0 {
+                cutoff = Some(cutoff_t.clamp(1.0, stream_params.sample_rate as f32 / 2.0 - 100.0));
+            }
+        }
+    }
+
+    let pan = ((note.pan as f32 / 500.0) + 1.0) / 2.0;
+
+    let loop_params = LoopParams {
+        mode: if region.loop_start == region.loop_end {
+            LoopMode::NoLoop
+        } else {
+            region.loop_mode
+        },
+        offset: region.offset,
+        start: region.loop_start,
+        end: region.loop_end,
+        stop: Some(region.sample_end),
+    };
+
+    let mut region_samples = region.sample.clone();
+    if stream_params.channels == ChannelCount::Stereo && region_samples.len() == 1 {
+        region_samples = Arc::new([region_samples[0].clone(), region_samples[0].clone()]);
+    }
+
+    SampleVoiceSpawnerParams {
+        pan,
+        volume: note.volume,
+        envelope,
+        speed_mult,
+        cutoff,
+        resonance: db_to_amp(note.resonance) * Q_BUTTERWORTH_F32,
+        filter_type: FilterType::LowPass,
+        interpolator: options.interpolator,
+        loop_params,
+        sample: region_samples,
+        exclusive_class: region.exclusive_class,
+    }
 }
 
 /// 某个 key 下、某个力度区间对应的 spawner 参数。
@@ -530,94 +596,61 @@ impl SampleSoundfont {
                     let mut spawner_params_list = new_spawner_table_with_capacity(&key_counts);
                     let mut unique_envelope_params: HashMap<EnvelopeKey, Arc<EnvelopeParameters>> =
                         HashMap::new();
+                    let mut envelope_for = |note: &Sf2NoteParams| -> Arc<EnvelopeParameters> {
+                        let envelope = envelope_descriptor_from_region_params(&note.ampeg_envelope);
+                        match unique_envelope_params.entry(EnvelopeKey::new(&envelope)) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let params = Arc::new(envelope.to_envelope_params(
+                                    stream_params.sample_rate,
+                                    options.vol_envelope_options,
+                                ));
+                                e.insert(params.clone());
+                                params
+                            }
+                        }
+                    };
 
                     for region in preset.regions {
-                        for key in region.keyrange.clone() {
+                        if region.note_params_key_dependent() {
+                            // 键号调制 / keynum→包络：逐个 key 求参数。
+                            for key in region.keyrange.clone() {
+                                for vel in region.velrange.clone() {
+                                    let note = region.note_params(key, vel);
+                                    let envelope = envelope_for(&note);
+                                    let params = build_spawner_params(
+                                        &region,
+                                        key,
+                                        &note,
+                                        envelope,
+                                        stream_params,
+                                        options,
+                                    );
+                                    spawner_params_list[key as usize]
+                                        .entries
+                                        .push(KeySpawnerParams { vel, params });
+                                }
+                            }
+                        } else {
+                            // 参数与 key 无关：按 vel 只算一次，key 维度只影响 speed_mult。
+                            // 同一 key 下的写入顺序仍按 vel 升序，稳定排序后与逐 key 展开一致。
+                            let base_key = *region.keyrange.start();
                             for vel in region.velrange.clone() {
-                                let note_params = region.note_params(key, vel);
-                                let envelope = envelope_descriptor_from_region_params(
-                                    &note_params.ampeg_envelope,
-                                );
-                                let envelope_params = match unique_envelope_params
-                                    .entry(EnvelopeKey::new(&envelope))
-                                {
-                                    std::collections::hash_map::Entry::Occupied(e) => {
-                                        e.get().clone()
-                                    }
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        let params = Arc::new(envelope.to_envelope_params(
-                                            stream_params.sample_rate,
-                                            options.vol_envelope_options,
-                                        ));
-                                        e.insert(params.clone());
-                                        params
-                                    }
-                                };
-                                let tuned_key_cents = (key as f32 - region.root_key as f32)
-                                    * region.scale_tuning as f32;
-                                let speed_mult = cents_factor(
-                                    tuned_key_cents
-                                        + region.fine_tune as f32
-                                        + region.coarse_tune as f32 * 100.0
-                                        + note_params.tune_cents,
-                                );
-
-                                let mut cutoff = None;
-                                if options.use_effects {
-                                    if let Some(cutoff_t) = note_params.cutoff {
-                                        if cutoff_t >= 1.0 {
-                                            cutoff = Some(cutoff_t.clamp(
-                                                1.0,
-                                                stream_params.sample_rate as f32 / 2.0 - 100.0,
-                                            ));
-                                        }
-                                    }
+                                let note = region.note_params(base_key, vel);
+                                let envelope = envelope_for(&note);
+                                for key in region.keyrange.clone() {
+                                    let params = build_spawner_params(
+                                        &region,
+                                        key,
+                                        &note,
+                                        envelope.clone(),
+                                        stream_params,
+                                        options,
+                                    );
+                                    spawner_params_list[key as usize]
+                                        .entries
+                                        .push(KeySpawnerParams { vel, params });
                                 }
-
-                                let pan = ((note_params.pan as f32 / 500.0) + 1.0) / 2.0;
-
-                                let loop_params = LoopParams {
-                                    mode: if region.loop_start == region.loop_end {
-                                        LoopMode::NoLoop
-                                    } else {
-                                        region.loop_mode
-                                    },
-                                    offset: region.offset,
-                                    start: region.loop_start,
-                                    end: region.loop_end,
-                                    stop: Some(region.sample_end),
-                                };
-
-                                let mut region_samples = region.sample.clone();
-                                if stream_params.channels == ChannelCount::Stereo
-                                    && region_samples.len() == 1
-                                {
-                                    region_samples = Arc::new([
-                                        region_samples[0].clone(),
-                                        region_samples[0].clone(),
-                                    ]);
-                                }
-
-                                let spawner_params = SampleVoiceSpawnerParams {
-                                    pan,
-                                    volume: note_params.volume,
-                                    envelope: envelope_params,
-                                    speed_mult,
-                                    cutoff,
-                                    resonance: db_to_amp(note_params.resonance) * Q_BUTTERWORTH_F32,
-                                    filter_type: FilterType::LowPass,
-                                    interpolator: options.interpolator,
-                                    loop_params,
-                                    sample: region_samples,
-                                    exclusive_class: region.exclusive_class,
-                                };
-
-                                spawner_params_list[key as usize]
-                                    .entries
-                                    .push(KeySpawnerParams {
-                                        vel,
-                                        params: spawner_params,
-                                    });
                             }
                         }
                     }
